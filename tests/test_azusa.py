@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import hikari
 from google.genai import types
 
@@ -649,7 +651,10 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         ctx = World().ctx()
         ctx.config = AgentConfig(search_models=tuple(f"s{i}" for i in range(len(replies))))
         client = NS(aio=NS(models=NS(generate_content=generate)))
-        with patch("plugins.azusa.tools.utility.get_genai_client", return_value=client):
+        with (
+            patch("plugins.azusa.tools.utility.get_genai_client", return_value=client),
+            patch.dict(os.environ, {"TAVILY_API_KEY": ""}),
+        ):
             return ctx, await REGISTRY.call(ctx, call("web_search", query="q"))
 
     async def test_falls_back_and_collects_sources(self):
@@ -662,6 +667,65 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<web_search_unverified>", result)
         _, result = await self.search(RuntimeError("429"))
         self.assertIn("không tra web được", result)
+
+
+class TavilyTests(unittest.IsolatedAsyncioTestCase):
+    """Runs against a local HTTP server standing in for api.tavily.com."""
+
+    async def search(self, status, body, google=None):
+        self.requests = []
+
+        async def handle(reader, writer):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            length = next(int(l.split(":")[1]) for l in head.splitlines() if l.lower().startswith("content-length"))
+            self.requests.append((head, json.loads(await reader.readexactly(length))))
+            data = json.dumps(body).encode()
+            writer.write(
+                f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+                "Connection: close\r\n\r\n".encode() + data
+            )
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/search"
+        client = NS(aio=NS(models=NS(generate_content=AsyncMock(return_value=google))))
+        ctx = World().ctx()
+        ctx.config = AgentConfig(search_models=("g",) if google else ())
+        async with aiohttp.ClientSession() as ctx.http:
+            with (
+                patch("plugins.azusa.tools.utility._TAVILY_URL", url),
+                patch("plugins.azusa.tools.utility.get_genai_client", return_value=client),
+                patch.dict(os.environ, {"TAVILY_API_KEY": "tvly-test"}),
+            ):
+                result = await REGISTRY.call(ctx, call("web_search", query="q", topic="news"))
+        server.close()
+        return ctx, result
+
+    async def test_results_and_request(self):
+        items = [{"title": f"T{i}", "url": f"https://e.com/{i}", "content": "nội dung " * 400,
+                  "published_date": "Tue, 22 Dec 2026"} for i in range(5)]
+        ctx, result = await self.search(200, {"results": items})
+        head, sent = self.requests[0]
+        self.assertIn("Bearer tvly-test", head)
+        self.assertEqual((sent["query"], sent["topic"], sent["search_depth"]), ("q", "news", "basic"))
+        self.assertIn("https://e.com/4", result)  # đủ 5 kết quả, không bị cắt mất
+        self.assertIn("22 Dec 2026", result)
+        self.assertEqual(ctx.sources[0], ("T0", "https://e.com/0"))
+        self.assertIn("web_search", ctx.untrusted)
+
+    async def test_falls_back_to_google(self):
+        web = NS(title="g", uri="https://g.com")
+        google = NS(text="từ google", candidates=[NS(grounding_metadata=NS(grounding_chunks=[NS(web=web)]))])
+        for status, body in ((432, {"detail": "hết credit"}), (200, {"results": []})):
+            ctx, result = await self.search(status, body, google)
+            self.assertEqual((result, ctx.sources), ("từ google", [("g", "https://g.com")]))
+
+    async def test_error_does_not_leak_the_key(self):
+        with self.assertLogs("azunyan.azusa", "WARNING") as logs:
+            _, result = await self.search(401, {"detail": "bad key"})
+        self.assertIn("không tra web được", result)
+        self.assertNotIn("tvly-test", "".join(logs.output) + result)
 
 
 class MemoryTests(unittest.TestCase):

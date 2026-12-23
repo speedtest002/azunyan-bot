@@ -28,7 +28,8 @@ settings:
   max_actions: 3                  # Số hành động tối đa mỗi yêu cầu
   memory_hours: 6
 
-# Model của Google dùng cho tool web_search, thử lần lượt (cần hỗ trợ Google Search và còn quota)
+# Tool web_search dùng Tavily nếu .env có TAVILY_API_KEY (1 credit mỗi lượt).
+# Các model Google dưới đây chỉ dùng khi không có key hoặc Tavily lỗi, thử lần lượt
 search_models: [models/gemma-4-31b-it, models/gemma-4-26b-a4b-it, models/gemini-2.5-flash]
 
 # Tắt tool theo tên, vd: [ban_member, delete_messages]

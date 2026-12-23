@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+from functools import partial
 from typing import Any
 
+import aiohttp
 from google.genai import types
 
 from plugins.ai.core import get_genai_client
@@ -19,7 +22,10 @@ from plugins.song.core import search_songs
 
 log = logging.getLogger("azunyan.azusa")
 
-_SEARCH_TIMEOUT = 40.0
+_TAVILY_URL = "https://api.tavily.com/search"
+_TAVILY_TIMEOUT = 15.0
+_TAVILY_CONTENT_LEN = 1000
+_GOOGLE_TIMEOUT = 40.0
 
 
 async def _calculate(ctx: ToolContext, args: dict[str, Any]) -> str:
@@ -68,40 +74,81 @@ async def _save_note(ctx: ToolContext, args: dict[str, Any]) -> ActionPlan:
     return ActionPlan(f"Lưu ghi chú `{args['key'][:80]}`", execute)
 
 
-async def _web_search(ctx: ToolContext, args: dict[str, Any]) -> str:
-    config = types.GenerateContentConfig(
-        system_instruction=ctx.prompts.render("web_search_system"),
-        tools=[types.Tool(google_search=types.GoogleSearch())],
+async def _search_tavily(ctx: ToolContext, query: str, topic: str) -> str | None:
+    """Search with Tavily (1 credit per call). Returns None when it is not configured or found nothing."""
+    api_key = os.getenv("TAVILY_API_KEY", "").strip()
+    if not api_key:
+        return None
+    async with ctx.http.post(
+        _TAVILY_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "query": query,
+            "topic": topic,
+            "search_depth": "basic",
+            "max_results": 5,
+            "include_published_date": True,
+        },
+        timeout=aiohttp.ClientTimeout(total=max(1.0, min(_TAVILY_TIMEOUT, ctx.deadline.remaining))),
+    ) as response:
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}: {(await response.text())[:200]}")
+        results = (await response.json()).get("results") or []
+
+    blocks = []
+    for item in results:
+        ctx.sources.append((item.get("title"), item.get("url")))
+        date = f" ({item['published_date']})" if item.get("published_date") else ""
+        content = " ".join((item.get("content") or "").split())[:_TAVILY_CONTENT_LEN]
+        blocks.append(f"- {item.get('title')}{date}\n  {item.get('url')}\n  {content}")
+    return "\n".join(blocks) or None
+
+
+async def _search_google(ctx: ToolContext, query: str, model: str) -> str | None:
+    """Ask a Google model that has built-in search."""
+    response = await asyncio.wait_for(
+        get_genai_client().aio.models.generate_content(
+            model=model,
+            contents=query,
+            config=types.GenerateContentConfig(
+                system_instruction=ctx.prompts.render("web_search_system"),
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+            ),
+        ),
+        timeout=min(_GOOGLE_TIMEOUT, ctx.deadline.remaining),
     )
-    for model in ctx.config.search_models:
+    if not response.text:
+        return None
+    metadata = response.candidates[0].grounding_metadata if response.candidates else None
+    found = [c.web for c in (metadata.grounding_chunks if metadata else None) or [] if c.web and c.web.uri]
+    ctx.sources.extend((web.title, web.uri) for web in found)
+    # Không có nguồn nghĩa là model tự trả lời mà không tra web
+    return response.text if found else f"{response.text}\n{ctx.prompts.render('web_search_unverified')}"
+
+
+async def _web_search(ctx: ToolContext, args: dict[str, Any]) -> str:
+    query = args["query"]
+    attempts = [("tavily", partial(_search_tavily, ctx, query, args.get("topic", "general")))]
+    attempts += [(model, partial(_search_google, ctx, query, model)) for model in ctx.config.search_models]
+    for name, search in attempts:
         if ctx.deadline.expired:
             break
         try:
-            response = await asyncio.wait_for(
-                get_genai_client().aio.models.generate_content(
-                    model=model, contents=args["query"], config=config
-                ),
-                timeout=min(_SEARCH_TIMEOUT, ctx.deadline.remaining),
-            )
-            text = response.text
+            if result := await search():
+                return result
         except Exception as exc:
-            log.warning("web_search with %s failed: %s: %s", model, type(exc).__name__, str(exc)[:200])
-            continue
-        if not text:
-            continue
-        metadata = response.candidates[0].grounding_metadata if response.candidates else None
-        found = [c.web for c in (metadata.grounding_chunks if metadata else None) or [] if c.web and c.web.uri]
-        ctx.sources.extend((web.title, web.uri) for web in found)
-        # Không có nguồn nghĩa là model tự trả lời mà không tra web
-        return text if found else f"{text}\n{ctx.prompts.render('web_search_unverified')}"
+            log.warning("web_search with %s failed: %s: %s", name, type(exc).__name__, str(exc)[:200])
     raise ToolError("Hiện không tra web được. Nói rõ điều này, không bịa thông tin.")
 
 
 TOOLS = [
     Tool(
         "web_search",
-        "Tra cứu web bằng Google. Dùng cho tin tức, dữ liệu mới hoặc khi không chắc chắn.",
-        {"query": {"type": "string", "description": "Câu cần tra cứu"}},
+        "Tra cứu web. Dùng cho tin tức, dữ liệu mới hoặc khi không chắc chắn.",
+        {
+            "query": {"type": "string", "maxLength": 400, "description": "Câu cần tra cứu, ngắn gọn"},
+            "topic": {"type": "string", "enum": ["general", "news"], "description": "news cho tin tức mới"},
+        },
         ("query",),
         run=_web_search,
     ),
