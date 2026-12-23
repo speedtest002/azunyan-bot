@@ -6,6 +6,7 @@
 #   stream_chunk_timeout_seconds: Timeout chờ chunk tiếp theo khi đang stream (giây)
 #   cooldown_seconds:             Thời gian tạm bỏ qua model khi gặp 503/429/timeout (giây)
 #   max_cooldown_seconds:         Giới hạn thời gian cooldown tối đa khi lỗi liên tiếp (giây)
+#   total_timeout_seconds:        Giới hạn tổng thời gian một yêu cầu, gồm cả khi đổi model (giây)
 #
 # Các trường cho mỗi model:
 #   name:             Tên hiển thị ở footer & log
@@ -21,6 +22,7 @@ settings:
   stream_chunk_timeout_seconds: 45
   cooldown_seconds: 60
   max_cooldown_seconds: 300
+  total_timeout_seconds: 180
 
 models:
   - name: gemma-4-31b-it

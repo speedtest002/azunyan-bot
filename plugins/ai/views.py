@@ -33,7 +33,10 @@ def sanitize_sources(
         if not url or len(url) > MAX_LINK_URL_LEN or url in seen_urls:
             continue
 
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            continue
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             continue
 
@@ -82,13 +85,15 @@ def smart_truncate(text: str, max_len: int = MAX_EMBED_LEN) -> str:
     return chunk
 
 
-def _find_open_code_fence(text: str) -> str | None:
+def find_open_code_fence(text: str) -> str | None:
     """Return the opening fenced code block header (e.g. '```python') if unclosed."""
     open_fence: str | None = None
     for line in text.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("```"):
             if open_fence is None:
+                if "```" in stripped[3:]:
+                    continue  # Mở và đóng ngay trên cùng một dòng
                 # Giữ lại ngôn ngữ sau ``` nhưng giới hạn độ dài để không làm tràn page sau
                 token = stripped.split()[0] if stripped.split() else "```"
                 open_fence = token[:32]
@@ -115,11 +120,15 @@ def split_text(text: str, max_len: int = MAX_EMBED_LEN) -> list[str]:
             chunk = remaining[:effective_max]
 
         rest = remaining[len(chunk) :].lstrip("\n")
-        open_fence = _find_open_code_fence(chunk)
+        open_fence = find_open_code_fence(chunk)
         if open_fence is not None and rest:
             chunk = f"{chunk}\n```"
-            # Chỉ mở lại fence ở trang kế tiếp nếu còn nội dung thực sự sau fence
-            rest = f"{open_fence}\n{rest}"
+            first_line, _, after = rest.partition("\n")
+            if first_line.strip() == "```":
+                # Cắt ngay trước dấu đóng fence: bỏ dấu đó, không mở lại code block rỗng
+                rest = after.lstrip("\n")
+            else:
+                rest = f"{open_fence}\n{rest}"
 
         parts.append(chunk)
         if len(rest) >= len(remaining):
