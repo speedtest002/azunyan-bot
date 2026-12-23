@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 import re
 
-import aiohttp
 import arc
 import hikari
 import miru
@@ -16,7 +15,7 @@ from plugins.ai.views import AIPaginationView
 
 log = logging.getLogger("azunyan.ai")
 
-_MAX_REPLY_CONTEXT_LEN = 1500
+_MAX_REPLY_CONTEXT_LEN = 4000  # Đủ cho một trang câu trả lời của bot
 
 
 async def _on_bot_stopping(_: hikari.StoppingEvent) -> None:
@@ -71,9 +70,12 @@ async def _resolve_referenced_message(ctx: lightbulb.PrefixContext) -> hikari.Me
 
 
 def _attach_reply_context(prompt: str, referenced: hikari.Message | None) -> str:
-    if referenced is None or not referenced.content:
+    if referenced is None:
         return prompt
-    ref_text = referenced.content.strip()
+    ref_text = (referenced.content or "").strip()
+    if not ref_text:
+        # Câu trả lời của bot nằm trong embed, không có content
+        ref_text = "\n\n".join(e.description for e in referenced.embeds if e.description).strip()
     if not ref_text:
         return prompt
     if len(ref_text) > _MAX_REPLY_CONTEXT_LEN:
@@ -96,7 +98,6 @@ async def ai_slash(
     prompt: arc.Option[str, arc.StrParams("prompt")],
     attachment: arc.Option[hikari.Attachment | None, arc.AttachmentParams("Ảnh đính kèm")] = None,
     miru_client: miru.Client = arc.inject(),
-    http_session: aiohttp.ClientSession = arc.inject(),
 ) -> None:
     # Defer ngay lập tức trước mọi thao tác I/O để tránh quá hạn 3s của Discord
     await ctx.defer()
@@ -146,10 +147,7 @@ async def ai_slash(
         followup_fn=followup_fn,
         thinking_fn=thinking_fn,
         author_id=ctx.author.id,
-        guild_id=ctx.guild_id,
-        channel_id=ctx.channel_id,
         paginate_fn=paginate_fn,
-        http_session=http_session,
     )
 
 
@@ -205,7 +203,6 @@ async def ai_prefix(ctx: lightbulb.PrefixContext) -> None:
     guild = ctx.get_guild()
     channel = ctx.get_channel()
     state = get_app_state(ctx.app)
-    http_session = state.container.http if state.container else None
 
     reaction_added = False
     try:
@@ -275,10 +272,7 @@ async def ai_prefix(ctx: lightbulb.PrefixContext) -> None:
             followup_fn=followup_fn,
             thinking_fn=thinking_fn,
             author_id=ctx.author.id,
-            guild_id=ctx.event.message.guild_id,
-            channel_id=ctx.event.message.channel_id,
             paginate_fn=paginate_fn,
-            http_session=http_session,
         )
     finally:
         if reaction_added:

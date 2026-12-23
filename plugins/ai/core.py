@@ -5,12 +5,14 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import inspect
+import ipaddress
 import logging
 from pathlib import Path
 import re
+import socket
 import time
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import ParseResult, parse_qs, urlparse
 
 import aiohttp
 from google import genai
@@ -18,6 +20,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 import hikari
 import yaml
+from yarl import URL
 
 from core.config import settings
 from plugins.ai.views import (
@@ -25,6 +28,7 @@ from plugins.ai.views import (
     MAX_EMBED_LEN,
     build_ai_embed,
     build_source_components,
+    find_open_code_fence,
     sanitize_sources,
     split_text,
 )
@@ -44,7 +48,17 @@ _QUERY_FORMAT_MIME = {
 _URL_STRIP_CHARS = "<>()[]\"'`,;."
 _MAX_IMAGE_COUNT = 5
 _MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB mỗi ảnh
+_MAX_IMAGE_REDIRECTS = 5
 _IMAGE_DOWNLOAD_TIMEOUT = 15.0
+_KNOWN_TOOLS = frozenset({"search"})
+_BLOCKED_FINISH_REASONS = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+})
+_DEADLINE_MESSAGE = "Xử lý quá lâu nên đã dừng — vui lòng thử lại sau."
 _STREAM_EDIT_INTERVAL = 1.5
 
 _NO_SEARCH_NOTICE = (
@@ -74,6 +88,7 @@ class AISettings:
     stream_chunk_timeout_seconds: float = 45.0
     cooldown_seconds: float = 60.0
     max_cooldown_seconds: float = 300.0
+    total_timeout_seconds: float = 180.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,9 +158,59 @@ _model_cooldowns: dict[str, tuple[float, int]] = {}
 # Lazy GenAI client
 _client: genai.Client | None = None
 
+# Users with a request in flight (one at a time per user)
+_active_users: set[int] = set()
+
+
+class AIUserError(RuntimeError):
+    """Error whose message is safe to show to the Discord user."""
+
+
+class _DeadlineExceededError(AIUserError):
+    """Raised when the whole request runs out of time."""
+
+
+class _ContentBlockedError(AIUserError):
+    """Raised when Gemini refuses the prompt or the response for content reasons."""
+
+    def __init__(self, reason: str, *, prompt_blocked: bool) -> None:
+        super().__init__(f"Nội dung bị bộ lọc của Gemini chặn ({reason}) — hãy thử diễn đạt khác.")
+        self.reason = reason
+        self.prompt_blocked = prompt_blocked
+
 
 class _EmptyModelResponseError(RuntimeError):
     """Raised when a model finishes streaming without returning any visible text."""
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Include the type: str(TimeoutError()) is empty."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _enum_name(value: Any) -> str:
+    return str(getattr(value, "name", value))
+
+
+def _append_notice(text: str, notice: str) -> str:
+    if find_open_code_fence(text) is not None:
+        text += "\n```"
+    return f"{text}\n\n-# ⚠️ {notice}"
+
+
+def _parse_tools(raw: Any, model_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        log.warning("Invalid tools=%r for model %s; ignoring", raw, model_name)
+        return ()
+    tools = tuple(str(t).strip().lower() for t in raw if str(t).strip())
+    unknown = [t for t in tools if t not in _KNOWN_TOOLS]
+    if unknown:
+        log.warning("Unknown tools %s for model %s; ignoring", unknown, model_name)
+    return tuple(t for t in tools if t in _KNOWN_TOOLS)
 
 
 def _parse_positive_float(value: Any, default: float, *, minimum: float = 1.0) -> float:
@@ -184,6 +249,9 @@ def _parse_ai_config(raw: Any) -> AIConfig:
         max_cooldown_seconds=_parse_positive_float(
             raw_settings.get("max_cooldown_seconds"), 300.0, minimum=0.0
         ),
+        total_timeout_seconds=_parse_positive_float(
+            raw_settings.get("total_timeout_seconds"), 180.0, minimum=10.0
+        ),
     )
 
     models: list[ModelConfig] = []
@@ -201,8 +269,7 @@ def _parse_ai_config(raw: Any) -> AIConfig:
             continue
 
         name = str(item.get("name") or model_id.removeprefix("models/")).strip()
-        raw_tools = item.get("tools") or []
-        tools = tuple(str(t).strip().lower() for t in raw_tools if str(t).strip()) if isinstance(raw_tools, list) else ()
+        tools = _parse_tools(item.get("tools"), name)
 
         thinking_level = item.get("thinking_level")
         thinking_level_str = str(thinking_level).strip().lower() if thinking_level is not None and str(thinking_level).strip() else None
@@ -316,7 +383,7 @@ def get_genai_client() -> genai.Client:
     global _client
     if _client is None:
         if not settings.gemini_api_key:
-            raise RuntimeError("Bot chưa được cấu hình GEMINI_API_KEY.")
+            raise AIUserError("Bot chưa được cấu hình GEMINI_API_KEY.")
         _client = genai.Client(api_key=settings.gemini_api_key)
     return _client
 
@@ -395,6 +462,16 @@ def _record_model_success(model_id: str) -> None:
     _model_cooldowns.pop(model_id, None)
 
 
+def _parse_http_url(url: str) -> ParseResult | None:
+    try:
+        parsed = urlparse(url)
+    except ValueError:  # vd: "http://[abc" -> Invalid IPv6 URL
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return parsed
+
+
 def detect_image_url(text: str) -> list[str]:
     """Extract valid http(s) image URLs from free-form text."""
     urls: list[str] = []
@@ -402,8 +479,8 @@ def detect_image_url(text: str) -> list[str]:
         word = raw_word.strip(_URL_STRIP_CHARS)
         if not word:
             continue
-        parsed = urlparse(word)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        parsed = _parse_http_url(word)
+        if parsed is None:
             continue
         if _IMAGE_EXT_RE.search(parsed.path):
             urls.append(word)
@@ -469,22 +546,54 @@ async def collect_image_urls(
 
         for emb in referenced_message.embeds:
             if emb.image and emb.image.url:
-                image_urls.append(emb.image.url)
+                image_urls.append(emb.image.proxy_url or emb.image.url)
             if emb.thumbnail and emb.thumbnail.url:
-                image_urls.append(emb.thumbnail.url)
+                image_urls.append(emb.thumbnail.proxy_url or emb.thumbnail.url)
 
     image_urls.extend(detect_image_url(prompt))
 
     valid_urls: list[str] = []
     seen: set[str] = set()
     for url in image_urls:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            continue
-        if url not in seen:
+        if _parse_http_url(url) is not None and url not in seen:
             seen.add(url)
             valid_urls.append(url)
     return valid_urls
+
+
+def _is_public_ip(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+class _PublicOnlyResolver(aiohttp.ThreadedResolver):
+    """Resolver that drops non-public addresses, so user URLs cannot reach internal services."""
+
+    async def resolve(
+        self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
+    ) -> list[Any]:
+        results = await super().resolve(host, port, family)
+        public = [r for r in results if _is_public_ip(r["host"])]
+        if not public:
+            raise OSError(f"{host} does not resolve to a public address")
+        return public
+
+
+def _check_download_url(url: URL) -> None:
+    """Reject non-http(s) URLs and non-public IP literals (aiohttp skips the resolver for those)."""
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError("unsupported URL")
+    try:
+        ipaddress.ip_address(url.host)
+    except ValueError:
+        return  # Hostname: _PublicOnlyResolver kiểm tra khi kết nối
+    if not _is_public_ip(url.host):
+        raise ValueError("non-public address")
 
 
 async def _download_single_image(
@@ -494,44 +603,57 @@ async def _download_single_image(
     max_bytes: int = _MAX_IMAGE_BYTES,
 ) -> types.Part | None:
     headers = {"User-Agent": "Mozilla/5.0 (compatible; AzunyanBot/1.0)"}
-    timeout = aiohttp.ClientTimeout(total=_IMAGE_DOWNLOAD_TIMEOUT)
     try:
-        async with session.get(url, headers=headers, timeout=timeout) as resp:
-            if resp.status != 200:
-                log.warning("Image download failed (%s): HTTP %s", url, resp.status)
-                return None
-
-            content_type = resp.headers.get("Content-Type", "")
-            clean_ct = content_type.split(";", 1)[0].strip().lower()
-            if clean_ct and not clean_ct.startswith("image/") and clean_ct != "application/octet-stream":
-                log.warning("Skipping non-image URL %s (Content-Type=%s)", url, clean_ct)
-                return None
-
-            content_length = resp.headers.get("Content-Length")
-            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
-                log.warning("Skipping oversized image %s (%s bytes)", url, content_length)
-                return None
-
-            buf = bytearray()
-            async for chunk in resp.content.iter_chunked(64 * 1024):
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    log.warning("Skipping oversized image %s (> %d bytes)", url, max_bytes)
-                    return None
-
-            if not buf:
-                return None
-
-            mime_type = guess_mime(url, content_type)
-            return types.Part.from_bytes(data=bytes(buf), mime_type=mime_type)
+        async with asyncio.timeout(_IMAGE_DOWNLOAD_TIMEOUT):
+            current = URL(url)
+            # Tự theo redirect để kiểm tra địa chỉ ở từng bước
+            for _ in range(_MAX_IMAGE_REDIRECTS + 1):
+                _check_download_url(current)
+                async with session.get(current, headers=headers, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                        current = current.join(URL(resp.headers["Location"]))
+                        continue
+                    return await _read_image_response(resp, url, max_bytes)
+            log.warning("Too many redirects for image %s", url)
+            return None
     except Exception as exc:
-        log.warning("Failed to download image %s: %s", url, exc)
+        log.warning("Failed to download image %s: %s", url, _describe_error(exc))
         return None
+
+
+async def _read_image_response(
+    resp: aiohttp.ClientResponse,
+    url: str,
+    max_bytes: int,
+) -> types.Part | None:
+    if resp.status != 200:
+        log.warning("Image download failed (%s): HTTP %s", url, resp.status)
+        return None
+
+    content_type = resp.headers.get("Content-Type", "")
+    clean_ct = content_type.split(";", 1)[0].strip().lower()
+    if not clean_ct.startswith("image/") and clean_ct != "application/octet-stream":
+        log.warning("Skipping non-image URL %s (Content-Type=%s)", url, clean_ct or "missing")
+        return None
+
+    if resp.content_length is not None and resp.content_length > max_bytes:
+        log.warning("Skipping oversized image %s (%s bytes)", url, resp.content_length)
+        return None
+
+    buf = bytearray()
+    async for chunk in resp.content.iter_chunked(64 * 1024):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            log.warning("Skipping oversized image %s (> %d bytes)", url, max_bytes)
+            return None
+
+    if not buf:
+        return None
+    return types.Part.from_bytes(data=bytes(buf), mime_type=guess_mime(url, content_type))
 
 
 async def download_images(
     image_urls: list[str],
-    http_session: aiohttp.ClientSession | None = None,
     *,
     max_images: int = _MAX_IMAGE_COUNT,
     max_bytes: int = _MAX_IMAGE_BYTES,
@@ -540,17 +662,13 @@ async def download_images(
     if not image_urls:
         return []
 
-    targets = image_urls[:max_images]
-    owns_session = http_session is None or http_session.closed
-    session = aiohttp.ClientSession() if owns_session else http_session
-    try:
+    # Session riêng: URL do người dùng nhập phải đi qua resolver chỉ cho phép IP public
+    connector = aiohttp.TCPConnector(resolver=_PublicOnlyResolver())
+    async with aiohttp.ClientSession(connector=connector) as session:
         results = await asyncio.gather(
-            *(_download_single_image(session, url, max_bytes=max_bytes) for url in targets)
+            *(_download_single_image(session, url, max_bytes=max_bytes) for url in image_urls[:max_images])
         )
-        return [part for part in results if part is not None]
-    finally:
-        if owns_session:
-            await session.close()
+    return [part for part in results if part is not None]
 
 
 def _build_system_prompt(
@@ -637,16 +755,22 @@ async def _stream_single_model(
     edit_fn: Callable[..., Any],
     thinking_fn: Callable[..., Any] | None,
     stream_state: dict[str, bool],
+    deadline: float,
 ) -> tuple[str, int, list[tuple[str, str]]]:
     """Stream content from one model. Returns (full_text, total_tokens, clean_sources)."""
-    stream = await asyncio.wait_for(
-        client.aio.models.generate_content_stream(
-            model=model.model,
-            contents=contents,
-            config=config,
-        ),
-        timeout=ai_settings.request_timeout_seconds,
-    )
+    try:
+        stream = await asyncio.wait_for(
+            client.aio.models.generate_content_stream(
+                model=model.model,
+                contents=contents,
+                config=config,
+            ),
+            timeout=min(ai_settings.request_timeout_seconds, deadline - time.monotonic()),
+        )
+    except TimeoutError:
+        if time.monotonic() >= deadline:
+            raise _DeadlineExceededError(_DEADLINE_MESSAGE) from None
+        raise
 
     full_text = ""
     total_tokens = 0
@@ -655,6 +779,7 @@ async def _stream_single_model(
     last_edited_len = 0
     thinking_notified = False
     finish_reason: str | None = None
+    deadline_hit = False
 
     stream_iter = aiter(stream)
     try:
@@ -662,15 +787,24 @@ async def _stream_single_model(
             try:
                 chunk = await asyncio.wait_for(
                     anext(stream_iter),
-                    timeout=ai_settings.stream_chunk_timeout_seconds,
+                    timeout=min(ai_settings.stream_chunk_timeout_seconds, deadline - time.monotonic()),
                 )
             except StopAsyncIteration:
                 break
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    deadline_hit = True
+                    break
+                raise
+
+            block_reason = getattr(chunk.prompt_feedback, "block_reason", None)
+            if block_reason is not None:
+                raise _ContentBlockedError(_enum_name(block_reason), prompt_blocked=True)
 
             if chunk.candidates:
                 candidate = chunk.candidates[0]
                 if candidate.finish_reason is not None:
-                    finish_reason = str(candidate.finish_reason)
+                    finish_reason = _enum_name(candidate.finish_reason)
 
                 content = candidate.content
                 parts = getattr(content, "parts", None) if content is not None else None
@@ -719,9 +853,20 @@ async def _stream_single_model(
                 pass
 
     if not full_text.strip():
+        if deadline_hit:
+            raise _DeadlineExceededError(_DEADLINE_MESSAGE)
+        if finish_reason in _BLOCKED_FINISH_REASONS:
+            raise _ContentBlockedError(finish_reason, prompt_blocked=False)
         raise _EmptyModelResponseError(
             f"{model.name} không trả về nội dung (finish_reason={finish_reason})"
         )
+
+    if deadline_hit:
+        full_text = _append_notice(full_text, "Câu trả lời bị cắt do quá thời gian xử lý.")
+    elif finish_reason == "MAX_TOKENS":
+        full_text = _append_notice(full_text, "Câu trả lời bị cắt do đạt giới hạn độ dài.")
+    elif finish_reason in _BLOCKED_FINISH_REASONS:
+        full_text = _append_notice(full_text, f"Câu trả lời bị bộ lọc của Gemini cắt ({finish_reason}).")
 
     clean_sources = sanitize_sources(raw_sources)
     return full_text, total_tokens, clean_sources
@@ -779,91 +924,140 @@ async def _deliver_final_response(
             raise
 
 
+async def _generate_with_fallback(
+    *,
+    ai_config: AIConfig,
+    client: genai.Client,
+    contents: list[types.Part],
+    author_name: str,
+    server_name: str,
+    channel_name: str,
+    edit_fn: Callable[..., Any],
+    thinking_fn: Callable[..., Any] | None,
+    deadline: float,
+) -> tuple[str, int, list[tuple[str, str]], str]:
+    """Try models in order. Returns (full_text, total_tokens, clean_sources, model_name)."""
+    last_error: Exception | None = None
+    streamed_partial = False
+
+    for model in _select_ordered_models(ai_config.models):
+        if time.monotonic() >= deadline:
+            raise _DeadlineExceededError(_DEADLINE_MESSAGE) from last_error
+
+        if streamed_partial:
+            await _safe_notify_thinking(thinking_fn, "✦ Model gặp sự cố, đang thử model khác...")
+
+        stream_state = {"did_stream_edit": False}
+        try:
+            system_prompt = _build_system_prompt(
+                author_name=author_name,
+                server_name=server_name,
+                channel_name=channel_name,
+                has_search="search" in model.tools,
+            )
+            full_text, total_tokens, clean_sources = await _stream_single_model(
+                client=client,
+                model=model,
+                contents=contents,
+                config=_build_generate_config(model, system_prompt),
+                ai_settings=ai_config.settings,
+                edit_fn=edit_fn,
+                thinking_fn=thinking_fn,
+                stream_state=stream_state,
+                deadline=deadline,
+            )
+            _record_model_success(model.model)
+            return full_text, total_tokens, clean_sources, model.name
+        except _DeadlineExceededError:
+            raise
+        except _ContentBlockedError as exc:
+            # Lỗi do nội dung, không phải do model: không cooldown
+            log.warning("%s blocked the request (%s)", model.name, exc.reason)
+            if exc.prompt_blocked:
+                raise
+            last_error = exc
+        except Exception as exc:
+            last_error = exc
+            should_cd, is_not_found = _classify_cooldown(exc)
+            cd_str = ""
+            if should_cd:
+                cd = _record_model_failure(model.model, ai_config.settings, is_not_found=is_not_found)
+                if cd > 0:
+                    cd_str = f" (cooldown {int(cd)}s)"
+            log.warning("Error on %s%s: %s — trying next model...", model.name, cd_str, _describe_error(exc))
+        # Chỉ báo chuyển model khi model cũ đã thực sự stream text ra Discord
+        streamed_partial = stream_state["did_stream_edit"]
+
+    if isinstance(last_error, _ContentBlockedError):
+        raise last_error
+    raise AIUserError("Không model nào trả lời được — vui lòng thử lại sau ít phút.") from last_error
+
+
 async def process_ai_request(
     prompt: str,
     image_urls: list[str],
     author_name: str,
     server_name: str,
     channel_name: str,
-    respond_fn: Callable[..., Any] | None = None,
-    edit_fn: Callable[..., Any] | None = None,
-    followup_fn: Callable[..., Any] | None = None,
+    *,
+    edit_fn: Callable[..., Any],
+    followup_fn: Callable[..., Any],
     thinking_fn: Callable[..., Any] | None = None,
     author_id: int = 0,
-    guild_id: int | None = None,
-    channel_id: int | None = None,
     paginate_fn: Callable[[Any], Any] | None = None,
-    http_session: aiohttp.ClientSession | None = None,
 ) -> None:
-    if edit_fn is None or followup_fn is None:
-        raise ValueError("edit_fn and followup_fn are required")
+    if author_id and author_id in _active_users:
+        await _send_error(
+            "Yêu cầu trước của bạn vẫn đang được xử lý — vui lòng đợi xong rồi thử lại.",
+            edit_fn,
+            followup_fn,
+        )
+        return
 
+    if author_id:
+        _active_users.add(author_id)
     try:
         ai_config = get_ai_config()
         client = get_genai_client()
+        deadline = time.monotonic() + ai_config.settings.total_timeout_seconds
 
-        image_parts = await download_images(image_urls, http_session=http_session)
-        prompt_text = prompt.strip() or "Hãy mô tả hoặc giải đáp về hình ảnh đính kèm."
+        prompt_text = prompt.strip()
+        image_parts = await download_images(image_urls)
+        missing_images = len(image_urls) - len(image_parts)
+        if image_urls and not image_parts and not prompt_text:
+            raise AIUserError("Không tải được ảnh nào — vui lòng kiểm tra lại ảnh hoặc đường dẫn.")
+
         contents: list[types.Part] = [
-            types.Part.from_text(text=f"{author_name}: {prompt_text}"),
+            types.Part.from_text(
+                text=f"{author_name}: {prompt_text or 'Hãy mô tả hoặc giải đáp về hình ảnh đính kèm.'}"
+            ),
             *image_parts,
         ]
-
-        ordered_models = _select_ordered_models(ai_config.models)
-        result: tuple[str, int, list[tuple[str, str]], str] | None = None
-        last_error: Exception | None = None
-        streamed_partial = False
-
-        for model in ordered_models:
-            has_search = "search" in model.tools
-            system_prompt = _build_system_prompt(
-                author_name=author_name,
-                server_name=server_name,
-                channel_name=channel_name,
-                has_search=has_search,
-            )
-            config = _build_generate_config(model, system_prompt)
-
-            if streamed_partial:
-                await _safe_notify_thinking(thinking_fn, "✦ Model gặp sự cố, đang thử model khác...")
-                streamed_partial = False
-
-            stream_state = {"did_stream_edit": False}
-            try:
-                full_text, total_tokens, clean_sources = await _stream_single_model(
-                    client=client,
-                    model=model,
-                    contents=contents,
-                    config=config,
-                    ai_settings=ai_config.settings,
-                    edit_fn=edit_fn,
-                    thinking_fn=thinking_fn,
-                    stream_state=stream_state,
+        if missing_images:
+            contents.append(
+                types.Part.from_text(
+                    text=f"[Hệ thống: {missing_images}/{len(image_urls)} ảnh không được gửi kèm. "
+                    "Không đoán nội dung các ảnh đó.]"
                 )
-                _record_model_success(model.model)
-                result = (full_text, total_tokens, clean_sources, model.name)
-                break
-            except Exception as exc:
-                last_error = exc
-                should_cd, is_not_found = _classify_cooldown(exc)
-                cd_str = ""
-                if should_cd:
-                    cd = _record_model_failure(model.model, ai_config.settings, is_not_found=is_not_found)
-                    if cd > 0:
-                        cd_str = f" (cooldown {int(cd)}s)"
-                log.warning("Error on %s%s: %s — trying next model...", model.name, cd_str, exc)
-                # Chỉ báo chuyển model khi model cũ đã thực sự stream text ra Discord
-                streamed_partial = stream_state["did_stream_edit"]
-                continue
+            )
 
-        if result is None:
-            if last_error is None:
-                raise RuntimeError("Không model nào trả về nội dung — vui lòng thử lại.")
-            raise RuntimeError(
-                "Không model nào trả lời được — vui lòng thử lại sau ít phút."
-            ) from last_error
+        full_text, total_tokens, clean_sources, winner_model = await _generate_with_fallback(
+            ai_config=ai_config,
+            client=client,
+            contents=contents,
+            author_name=author_name,
+            server_name=server_name,
+            channel_name=channel_name,
+            edit_fn=edit_fn,
+            thinking_fn=thinking_fn,
+            deadline=deadline,
+        )
+        if missing_images:
+            full_text = _append_notice(
+                full_text,
+                f"Chỉ đọc được {len(image_parts)}/{len(image_urls)} ảnh (tối đa {_MAX_IMAGE_COUNT} ảnh mỗi lần).",
+            )
 
-        full_text, total_tokens, clean_sources, winner_model = result
         await _deliver_final_response(
             full_text=full_text,
             model_name=winner_model,
@@ -874,14 +1068,26 @@ async def process_ai_request(
             followup_fn=followup_fn,
             paginate_fn=paginate_fn,
         )
-
-    except Exception as exc:
+    except AIUserError as exc:
+        log.warning("AI request failed: %s (cause: %r)", exc, exc.__cause__)
+        await _send_error(str(exc), edit_fn, followup_fn)
+    except Exception:
         log.exception("AI processing error")
-        err_embed = hikari.Embed(description=f"**Lỗi:** {str(exc)[:1000]}", color=0xED4245)
+        await _send_error("Có lỗi xảy ra khi xử lý — vui lòng thử lại sau.", edit_fn, followup_fn)
+    finally:
+        _active_users.discard(author_id)
+
+
+async def _send_error(
+    message: str,
+    edit_fn: Callable[..., Any],
+    followup_fn: Callable[..., Any],
+) -> None:
+    embed = hikari.Embed(description=f"**Lỗi:** {message}", color=0xED4245)
+    try:
+        await edit_fn(embed)
+    except Exception:
         try:
-            await edit_fn(err_embed)
-        except Exception:
-            try:
-                await followup_fn(err_embed)
-            except Exception as send_exc:
-                log.warning("Failed to deliver AI error embed: %s", send_exc)
+            await followup_fn(embed)
+        except Exception as exc:
+            log.warning("Failed to deliver AI error embed: %s", _describe_error(exc))
