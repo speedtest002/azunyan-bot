@@ -9,6 +9,7 @@ import hikari
 import miru
 
 import core.prefix as lightbulb
+from core.prompts import PromptError, load_prompts
 from core.state import get_app_state
 from plugins.ai.core import close_ai_client, collect_image_urls, process_ai_request
 from plugins.ai.views import AIPaginationView
@@ -81,9 +82,10 @@ def _attach_reply_context(prompt: str, referenced: hikari.Message | None) -> str
     if len(ref_text) > _MAX_REPLY_CONTEXT_LEN:
         ref_text = ref_text[:_MAX_REPLY_CONTEXT_LEN] + "…"
     ref_author = getattr(referenced.author, "global_name", None) or referenced.author.username
-    context_block = f"[Đang trả lời tin nhắn của {ref_author}]:\n{ref_text}"
+    prompts = load_prompts()
+    context_block = prompts.render("ai_reply_context", author=ref_author, content=ref_text)
     if prompt:
-        return f"{context_block}\n\n[Yêu cầu]:\n{prompt}"
+        return f"{context_block}\n\n{prompts.render('ai_request', request=prompt)}"
     return context_block
 
 
@@ -190,7 +192,11 @@ async def ai_prefix(ctx: lightbulb.PrefixContext) -> None:
         attachments=list(ctx.event.message.attachments),
         referenced_message=referenced,
     )
-    prompt = _attach_reply_context(raw_prompt, referenced)
+    try:
+        prompt = _attach_reply_context(raw_prompt, referenced)
+    except PromptError as exc:
+        await ctx.event.message.respond(f"**Lỗi:** {exc}", reply=True, reply_must_exist=False)
+        return
 
     if not prompt and not image_urls:
         await ctx.event.message.respond(

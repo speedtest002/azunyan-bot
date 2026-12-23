@@ -1,0 +1,62 @@
+# Cấu hình AI agent (ping bot để dùng). Bot tự nạp lại khi file này thay đổi.
+# Lệnh /ai dùng file riêng: ai_models.yaml
+#
+# providers: API key đặt trong .env, ở đây chỉ ghi TÊN biến. Model của provider chưa có key sẽ bị bỏ qua.
+# models: thử lần lượt từ trên xuống, model lỗi thì chuyển sang model kế tiếp.
+#   provider:         Tên trong mục providers (mặc định gemini)
+#   supports_tools:   (mặc định true) false: model chỉ trả lời chữ, không thực hiện hành động
+#   supports_images:  (mặc định false) true: model đọc được ảnh
+#   thinking_level / thinking_budget: chỉ cho Gemini
+#   extra_body:       Tham số riêng gửi thêm cho provider chuẩn OpenAI
+#   enabled:          (mặc định true)
+
+providers:
+  gemini: {type: gemini}
+  openrouter: {type: openai, base_url: "https://openrouter.ai/api/v1", api_key_env: OPENROUTER_API_KEY}
+  nvidia: {type: openai, base_url: "https://integrate.api.nvidia.com/v1", api_key_env: NVIDIA_API_KEY}
+  deepseek: {type: openai, base_url: "https://api.deepseek.com", api_key_env: DEEPSEEK_API_KEY}
+  groq: {type: openai, base_url: "https://api.groq.com/openai/v1", api_key_env: GROQ_API_KEY}
+
+settings:
+  request_timeout_seconds: 20     # Chờ model bắt đầu trả lời, quá hạn thì chuyển model
+  stream_chunk_timeout_seconds: 60
+  total_timeout_seconds: 240      # Tổng thời gian một yêu cầu, không tính lúc chờ xác nhận
+  confirm_timeout_seconds: 60     # Hết giờ mà chưa bấm thì coi như huỷ
+  cooldown_seconds: 60
+  max_cooldown_seconds: 300
+  max_steps: 6                    # Số vòng gọi tool tối đa
+  max_actions: 3                  # Số hành động tối đa mỗi yêu cầu
+  memory_hours: 6
+
+# Model của Google dùng cho tool web_search, thử lần lượt (cần hỗ trợ Google Search và còn quota)
+search_models: [models/gemma-4-31b-it, models/gemma-4-26b-a4b-it, models/gemini-2.5-flash]
+
+# Tắt tool theo tên, vd: [ban_member, delete_messages]
+disabled_tools: []
+
+models:
+  - name: gemini-3.8-flash
+    model: models/gemini-3.8-flash
+    supports_images: true
+    thinking_level: low
+
+  - name: gemini-3.6-flash
+    model: models/gemini-3.6-flash
+    supports_images: true
+    thinking_level: low
+
+  - name: gemini-2.5-flash
+    model: models/gemini-2.5-flash
+    supports_images: true
+    thinking_budget: -1
+
+  # Ví dụ cho provider khác: điền key vào .env, đổi enabled thành true
+  - name: glm-5.3 (OpenRouter)
+    provider: openrouter
+    model: z-ai/glm-5.3:free
+    enabled: false
+
+  - name: glm-5.3-flash (NVIDIA)
+    provider: nvidia
+    model: z-ai/glm-5.3-flash
+    enabled: false
