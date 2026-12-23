@@ -11,6 +11,7 @@ from google.genai import types
 
 import plugins.ai as ai
 from plugins.ai import core, views
+from tests.fakes import PROMPTS
 
 CONFIG = core.AIConfig(models=(core.ModelConfig("a", "a"), core.ModelConfig("b", "b")))
 
@@ -62,7 +63,8 @@ class ParsingTests(unittest.TestCase):
     def test_repo_config_is_valid(self):
         self.assertTrue(core.get_ai_config().models)
 
-    def test_reply_context_uses_embed(self):
+    @patch.object(ai, "load_prompts", return_value=PROMPTS)
+    def test_reply_context_uses_embed(self, _):
         author = NS(global_name=None, username="bot")
         ref = NS(content=None, author=author, embeds=[NS(description="câu trả lời cũ")])
         self.assertIn("câu trả lời cũ", ai._attach_reply_context("giải thích thêm", ref))
@@ -156,7 +158,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(core, "get_genai_client", return_value=client),
             patch.object(core, "get_ai_config", return_value=config),
-            patch.object(core, "get_prompts", return_value={}),
+            patch.object(core, "load_prompts", return_value=PROMPTS),
             patch.object(core, "download_images", AsyncMock(return_value=list(images))),
         ):
             await core.process_ai_request(

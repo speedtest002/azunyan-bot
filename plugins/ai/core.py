@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 import inspect
 import ipaddress
 import logging
@@ -23,6 +22,7 @@ import yaml
 from yarl import URL
 
 from core.config import settings
+from core.prompts import PromptError, load_prompts
 from plugins.ai.views import (
     AIPaginationView,
     MAX_EMBED_LEN,
@@ -60,15 +60,6 @@ _BLOCKED_FINISH_REASONS = frozenset({
 })
 _DEADLINE_MESSAGE = "Xử lý quá lâu nên đã dừng — vui lòng thử lại sau."
 _STREAM_EDIT_INTERVAL = 1.5
-
-_NO_SEARCH_NOTICE = (
-    "\n\n=== LƯU Ý CÔNG CỤ (BẮT BUỘC) ===\n"
-    "- Công cụ web search (Google Search) hiện ĐANG TẮT cho lượt trả lời này.\n"
-    "- TUYỆT ĐỐI KHÔNG nói là đã tra cứu/tìm kiếm web và KHÔNG bịa thông tin thời gian thực "
-    "(thời tiết, tin tức mới, tỷ giá, sự kiện gần đây...).\n"
-    "- Nếu câu hỏi đòi hỏi dữ liệu thời gian thực hoặc bạn không chắc chắn, hãy trả lời thẳng thắn "
-    "rằng hiện không thể tra cứu web để kiểm chứng."
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,9 +137,6 @@ _DEFAULT_AI_CONFIG = AIConfig(
 )
 
 # Hot-reload caches (keyed by file mtime_ns)
-_prompts_cache: dict[str, Any] = {}
-_prompts_mtime_ns: int | None = None
-
 _ai_config_cache: AIConfig | None = None
 _ai_config_mtime_ns: int | None = None
 
@@ -344,38 +332,6 @@ def get_ai_config(path: Path | None = None) -> AIConfig:
         if _ai_config_cache is None:
             _ai_config_cache = _DEFAULT_AI_CONFIG
         return _ai_config_cache
-
-
-def get_prompts(path: Path | None = None) -> dict[str, Any]:
-    """Load prompts.yaml with mtime-based hot reload."""
-    global _prompts_cache, _prompts_mtime_ns
-
-    prompts_path = path or Path(settings.prompts_path)
-    try:
-        mtime_ns = prompts_path.stat().st_mtime_ns
-    except OSError as exc:
-        if not _prompts_cache:
-            log.warning("Cannot access %s (%s)", prompts_path, exc)
-        return _prompts_cache
-
-    if _prompts_cache and _prompts_mtime_ns == mtime_ns and path is None:
-        return _prompts_cache
-
-    try:
-        with prompts_path.open("r", encoding="utf-8") as f:
-            loaded = yaml.safe_load(f) or {}
-        if not isinstance(loaded, dict):
-            raise ValueError("prompts.yaml root must be a mapping")
-        if path is None:
-            is_reload = bool(_prompts_cache)
-            _prompts_cache = loaded
-            _prompts_mtime_ns = mtime_ns
-            if is_reload:
-                log.info("Reloaded %s", prompts_path)
-        return loaded
-    except Exception as exc:
-        log.warning("Failed to parse %s: %s — keeping previous prompts", prompts_path, exc)
-        return _prompts_cache
 
 
 def get_genai_client() -> genai.Client:
@@ -678,29 +634,12 @@ def _build_system_prompt(
     channel_name: str,
     has_search: bool,
 ) -> str:
-    prompts = get_prompts()
-    template = prompts.get("MainSystemPrompt")
-    if not isinstance(template, str) or not template.strip():
-        system_prompt = (
-            f"Bạn là Nakano Azusa, trợ lý trên server Discord {server_name} (#{channel_name}). "
-            f"Người dùng hiện tại: {author_name}."
-        )
-    else:
-        try:
-            system_prompt = template.format(
-                current_time=datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S"),
-                server_name=server_name,
-                channel_name=channel_name,
-                username=author_name,
-            )
-        except Exception as exc:
-            log.warning("Failed to format MainSystemPrompt (%s) — using raw template", exc)
-            system_prompt = template
-
-    if not has_search:
-        system_prompt += _NO_SEARCH_NOTICE
-
-    return system_prompt
+    return load_prompts().system(
+        "search" if has_search else "no_search",
+        username=author_name,
+        server_name=server_name,
+        channel_name=channel_name,
+    )
 
 
 def _build_generate_config(model: ModelConfig, system_prompt: str) -> types.GenerateContentConfig:
@@ -1017,6 +956,7 @@ async def process_ai_request(
     if author_id:
         _active_users.add(author_id)
     try:
+        prompts = load_prompts()
         ai_config = get_ai_config()
         client = get_genai_client()
         deadline = time.monotonic() + ai_config.settings.total_timeout_seconds
@@ -1029,15 +969,16 @@ async def process_ai_request(
 
         contents: list[types.Part] = [
             types.Part.from_text(
-                text=f"{author_name}: {prompt_text or 'Hãy mô tả hoặc giải đáp về hình ảnh đính kèm.'}"
+                text=f"{author_name}: {prompt_text or prompts.render('ai_empty_request')}"
             ),
             *image_parts,
         ]
         if missing_images:
             contents.append(
                 types.Part.from_text(
-                    text=f"[Hệ thống: {missing_images}/{len(image_urls)} ảnh không được gửi kèm. "
-                    "Không đoán nội dung các ảnh đó.]"
+                    text=prompts.render(
+                        "ai_images_missing", missing=missing_images, total=len(image_urls)
+                    )
                 )
             )
 
@@ -1068,7 +1009,7 @@ async def process_ai_request(
             followup_fn=followup_fn,
             paginate_fn=paginate_fn,
         )
-    except AIUserError as exc:
+    except (AIUserError, PromptError) as exc:
         log.warning("AI request failed: %s (cause: %r)", exc, exc.__cause__)
         await _send_error(str(exc), edit_fn, followup_fn)
     except Exception:

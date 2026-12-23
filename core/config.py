@@ -33,8 +33,9 @@ class Settings:
     anisongdb_url: str
     media_url: str
     amq_guild_id: int
-    prompts_path: str
+    prompts_dir: str
     ai_models_path: str
+    agent_models_path: str
     log_dir: str
     cloudflare_worker_url: str
 
@@ -42,10 +43,11 @@ class Settings:
 def load_settings() -> Settings:
     owner_id = _get_int("BOT_OWNER_ID", 0) or None
     
-    # Mặc định tìm file prompts.yaml và ai_models.yaml ở thư mục gốc nếu không có cấu hình env
+    # Mặc định tìm thư mục prompts và các file model ở thư mục gốc nếu không có cấu hình env
     project_root = Path(__file__).resolve().parents[1]
-    default_prompts = str(project_root / "prompts.yaml")
+    default_prompts = str(project_root / "data" / "prompts")
     default_ai_models = str(project_root / "ai_models.yaml")
+    default_agent_models = str(project_root / "agent_models.yaml")
 
     return Settings(
         discord_token=os.getenv("DISCORD_TOKEN", ""),
@@ -59,8 +61,9 @@ def load_settings() -> Settings:
         anisongdb_url=os.getenv("ANISONGDB_URL", ""),
         media_url=os.getenv("MEDIA_URL", ""),
         amq_guild_id=_get_int("AMQ_GUILD_ID", 1361617403112460389),
-        prompts_path=os.getenv("PROMPTS_PATH", default_prompts),
+        prompts_dir=os.getenv("PROMPTS_DIR", default_prompts),
         ai_models_path=os.getenv("AI_MODELS_PATH", default_ai_models),
+        agent_models_path=os.getenv("AGENT_MODELS_PATH", default_agent_models),
         log_dir=os.getenv("LOG_DIR", "logs"),
         cloudflare_worker_url=os.getenv("CLOUDFLARE_WORKER_URL", ""),
     )
@@ -69,7 +72,7 @@ def load_settings() -> Settings:
 settings = load_settings()
 
 AMQ_GUILD_ID: int = settings.amq_guild_id
-PROMPTS_PATH: str = settings.prompts_path
+PROMPTS_DIR: str = settings.prompts_dir
 AI_MODELS_PATH: str = settings.ai_models_path
 LOG_DIR: str = settings.log_dir
 BOT_OWNER_ID: int = settings.bot_owner_id or 0

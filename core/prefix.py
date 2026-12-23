@@ -250,6 +250,13 @@ class PrefixClient:
         for name in (spec.name, *spec.aliases):
             self._commands.pop(name.casefold(), None)
 
+    def is_command(self, content: str) -> bool:
+        """Whether this message content would run a registered prefix command."""
+        if not content.startswith(self.prefix):
+            return False
+        parts = self._split_arguments(content.removeprefix(self.prefix).strip())
+        return bool(parts) and parts[0].casefold() in self._commands
+
     def add_listener(self, event_type: type[EventT], callback: Callable[[EventT], Awaitable[None]]) -> None:
         spec = ListenerSpec(event_type=event_type, callback=callback)
         self._listeners.append(spec)

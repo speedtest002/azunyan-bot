@@ -10,6 +10,15 @@
 - **giải trí**: ai (chat Gemini), whatanime (tìm anime từ ảnh), kanji (tra chữ Kanji), song (tìm nhạc anime), omikuji (xin xăm đầu năm), xinxam (100 quẻ Quan Thánh).
 - **admin**: role (quản lý role), partyrank (tạo Party Rank).
 
+### AI agent
+
+Ping bot kèm yêu cầu, không cần lệnh: `@Azunyan mute @ai_đó 10 phút`, hoặc reply một tin nhắn rồi gõ `@Azunyan mute thằng này`. Reply vào câu trả lời của bot để nói tiếp.
+
+- Làm được: tra web, tính toán, tra từ điển/kanji/bài hát, ghi chú, đọc tin nhắn trong kênh, mute, kick, ban, role, xoá tin nhắn, ghim, slowmode.
+- Người ra lệnh và bot đều phải có quyền Discord tương ứng, và role cao hơn người bị xử lý.
+- Kick, ban, xoá tin nhắn luôn cần bấm xác nhận. Các hành động khác cần xác nhận khi AI đã đọc nội dung do người khác viết.
+- Model và giới hạn nằm trong `agent_models.yaml`, API key nằm trong `.env`. Nội dung agent đọc được sẽ gửi tới nhà cung cấp model đang dùng.
+
 ---
 
 ## Cài đặt & Chạy
@@ -34,6 +43,14 @@ uv sync
 cp .env.example .env
 ```
 Điền đầy đủ thông tin vào file `.env`
+
+Prompt không nằm trong git. Đặt chúng ở `data/prompts/` (hoặc thư mục trong `PROMPTS_DIR`):
+
+- Mỗi prompt dài là một file: `system.md` (tính cách), `search.md`, `no_search.md`, `agent_rules.md`, `agent_no_tools.md`.
+- Các câu ngắn nằm trong `snippets.yaml`.
+- Danh sách đầy đủ và các biến `$tên` bắt buộc nằm ở `REQUIRED` trong `core/prompts.py`. Thiếu prompt nào thì log sẽ ghi rõ.
+
+Bot tự nạp lại khi file thay đổi. Khi chạy bằng image, mount thư mục `data` vào `/app/data`.
 ### 3. Chạy Bot
 ```bash
 uv run python main.py
