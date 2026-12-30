@@ -340,7 +340,12 @@ def get_genai_client() -> genai.Client:
     if _client is None:
         if not settings.gemini_api_key:
             raise AIUserError("Bot chưa được cấu hình GEMINI_API_KEY.")
-        _client = genai.Client(api_key=settings.gemini_api_key)
+        # google-genai>=3 defaults to Gemini API v1; keep v1beta so the
+        # configured model set (ai_models.yaml / agent_models.yaml) stays available.
+        _client = genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
     return _client
 
 
