@@ -68,14 +68,16 @@ async def role_create(
         if icon and "ROLE_ICONS" in guild.features:
             display_icon = await icon.read()
 
-        new_role = await guild.create_role(
+        rest = ctx.client.rest
+        new_role = await rest.create_role(
+            guild.id,
             name=name,
             color=parsed_color,
-            icon=display_icon,
+            icon=display_icon if display_icon is not None else hikari.UNDEFINED,
             permissions=hikari.Permissions.NONE,
             mentionable=True,
         )
-        await ctx.author.add_role(new_role)  # type: ignore[union-attr]
+        await rest.add_role_to_member(guild.id, ctx.author.id, new_role)
         await ctx.respond(f"Đã tạo và gán role **{name}** với màu `{color}`.", flags=hikari.MessageFlag.EPHEMERAL)
     except hikari.ForbiddenError:
         await ctx.respond("Bot không đủ quyền để tạo role.", flags=hikari.MessageFlag.EPHEMERAL)
