@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import hikari
 
+from core.permissions import guild_permissions, is_above_role, top_role_position
 from plugins.role.repository import ColorRoleRepository
 
 MAX_COLOR_ROLES = 150
@@ -68,11 +69,11 @@ class ColorRoleService:
 
         if role is not None:
             # Reusing an existing role: it must sit strictly below the bot's top role.
-            if role.position >= self._top_position(my_member):
+            if not is_above_role(guild, my_member, role):
                 raise RoleHierarchyError()
         else:
             await self._ensure_role_budget(guild)
-            if self._top_position(my_member) < 1:
+            if top_role_position(guild, my_member) < 1:
                 raise RoleHierarchyError()
 
             role = await rest.create_role(
@@ -150,14 +151,9 @@ class ColorRoleService:
 
     def _require_manage_roles(self, guild: hikari.GatewayGuild) -> hikari.Member:
         my_member = guild.get_my_member()
-        if my_member is None or not my_member.permissions & hikari.Permissions.MANAGE_ROLES:
+        if my_member is None or not guild_permissions(guild, my_member) & hikari.Permissions.MANAGE_ROLES:
             raise BotMissingPermissionsError()
         return my_member
-
-    @staticmethod
-    def _top_position(member: hikari.Member) -> int:
-        top_role = member.get_top_role()
-        return top_role.position if top_role is not None else 0
 
     async def _find_managed_role(self, guild: hikari.GatewayGuild, color_value: int) -> hikari.Role | None:
         role_id = await self.repository.get_by_color(guild.id, color_value)
@@ -194,7 +190,7 @@ class ColorRoleService:
         exclude_member_id: int,
     ) -> bool:
         my_member = guild.get_my_member()
-        if my_member is None or role.position >= self._top_position(my_member):
+        if my_member is None or not is_above_role(guild, my_member, role):
             return False
 
         # Member cache lags behind the REST removal, so ignore the member we just updated.

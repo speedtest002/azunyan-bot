@@ -8,6 +8,7 @@ from lightbulb.client import GatewayEnabledClient
 
 from core.config import AMQ_GUILD_ID
 from core.container import AppContainer
+from core.permissions import guild_permissions
 from plugins.role.repository import ColorRoleRepository
 from plugins.role.service import (
     BotMissingPermissionsError,
@@ -45,12 +46,12 @@ async def role_add(
     member: arc.Option[hikari.Member, arc.MemberParams("Member cần thêm role")],
     role: arc.Option[hikari.Role, arc.RoleParams("Role cần thêm")],
 ) -> None:
-    if not ctx.member or not ctx.member.permissions & hikari.Permissions.MANAGE_ROLES:
-        await ctx.respond("Bạn không có quyền dùng lệnh này.", flags=hikari.MessageFlag.EPHEMERAL)
-        return
     guild = ctx.get_guild()
     if not guild:
         await ctx.respond("Không tìm thấy server.", flags=hikari.MessageFlag.EPHEMERAL)
+        return
+    if not ctx.member or not guild_permissions(guild, ctx.member) & hikari.Permissions.MANAGE_ROLES:
+        await ctx.respond("Bạn không có quyền dùng lệnh này.", flags=hikari.MessageFlag.EPHEMERAL)
         return
     if role.id in member.role_ids:
         await ctx.respond(f"{member.mention} đã có role `{role.name}`.", flags=hikari.MessageFlag.EPHEMERAL)

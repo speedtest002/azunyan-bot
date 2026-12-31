@@ -24,13 +24,14 @@ OTHER_ID = GUILD_ID + 3
 BOT_ROLE_ID = GUILD_ID + 11
 
 
-def make_role(role_id, name, color_hex="#FF5733", position=1, managed=False):
+def make_role(role_id, name, color_hex="#FF5733", position=1, managed=False, perms=P.NONE):
     return NS(
         id=role_id,
         name=name,
         color=hikari.Color.of(color_hex),
         position=position,
         is_managed=managed,
+        permissions=perms,
         mention=f"<@&{role_id}>",
     )
 
@@ -92,7 +93,7 @@ class FakeRest:
 
 def make_world(*extra_roles, member_role_ids=(), extra_members=()):
     everyone = make_role(EVERYONE_ID, "@everyone", color_hex="#000000", position=0)
-    bot_role = make_role(BOT_ROLE_ID, "bot", color_hex="#000000", position=10)
+    bot_role = make_role(BOT_ROLE_ID, "bot", color_hex="#000000", position=10, perms=P.MANAGE_ROLES)
     roles = {EVERYONE_ID: everyone, BOT_ROLE_ID: bot_role}
     for role in extra_roles:
         roles[role.id] = role
@@ -105,6 +106,7 @@ def make_world(*extra_roles, member_role_ids=(), extra_members=()):
 
     guild = NS(
         id=GUILD_ID,
+        owner_id=GUILD_ID + 999,
         features=("ROLE_ICONS",),
         get_role=roles.get,
         get_roles=lambda: roles,
@@ -267,7 +269,7 @@ class ApplyColorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_requires_bot_manage_roles_permission(self):
         w = make_world()
-        w.bot.permissions = P.NONE
+        w.roles[BOT_ROLE_ID].permissions = P.NONE
 
         with self.assertRaises(BotMissingPermissionsError):
             await w.service.apply_color(
@@ -285,7 +287,8 @@ class ApplyColorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_creating_when_bot_has_no_role_above_everyone(self):
         w = make_world()
-        w.bot.get_top_role = lambda: make_role(GUILD_ID, "@everyone", color_hex="#000000", position=0)
+        w.roles[EVERYONE_ID].permissions = P.MANAGE_ROLES
+        w.bot.role_ids = [EVERYONE_ID]
 
         with self.assertRaises(RoleHierarchyError):
             await w.service.apply_color(
